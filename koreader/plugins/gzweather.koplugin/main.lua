@@ -11,7 +11,7 @@ local IMAGE_URL = "https://mxz99344.github.io/kindle-guangzhou-weather/weather.p
 local SAVE_DIR = "/mnt/us/koreader/screensaver_gz"
 local SAVE_FILE = SAVE_DIR .. "/weather.png"
 local TMP_FILE = SAVE_DIR .. "/weather.png.tmp"
-local MIN_REFRESH_INTERVAL = 1800
+local MIN_REFRESH_INTERVAL = 3600
 
 local GZWeather = WidgetContainer:extend{
     name = "gzweather",
@@ -78,13 +78,19 @@ local function fetchWithCurl(url, dest_path)
     return ret == 0 or ret == true
 end
 
+local function applyScreensaverSettings()
+    G_reader_settings:saveSetting("screensaver_type", "random_image")
+    G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
+    G_reader_settings:saveSetting("screensaver_show_message", false)
+    G_reader_settings:saveSetting("screensaver_img_background", "white")
+end
+
 function GZWeather:init()
     lfs.mkdir(SAVE_DIR)
     self.ui.menu:registerToMainMenu(self)
 
     if G_reader_settings:hasNot("gzweather_initialized") then
-        G_reader_settings:saveSetting("screensaver_type", "random_image")
-        G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
+        applyScreensaverSettings()
         G_reader_settings:saveSetting("gzweather_auto_sync", true)
         G_reader_settings:saveSetting("gzweather_initialized", true)
     end
@@ -106,8 +112,7 @@ function GZWeather:addToMainMenu(menu_items)
             {
                 text = _("启用为当前锁屏壁纸"),
                 callback = function()
-                    G_reader_settings:saveSetting("screensaver_type", "random_image")
-                    G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
+                    applyScreensaverSettings()
                     UIManager:show(InfoMessage:new{
                         text = _("已将锁屏壁纸设为「广州天气屏保」，按电源键锁屏即可查看效果。"),
                         timeout = 3,
@@ -193,8 +198,7 @@ function GZWeather:downloadWeather(interactive)
         os.remove(SAVE_FILE)
         os.rename(TMP_FILE, SAVE_FILE)
         G_reader_settings:saveSetting("gzweather_last_update", os.time())
-        G_reader_settings:saveSetting("screensaver_type", "random_image")
-        G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
+        applyScreensaverSettings()
         logger.info("GZWeather: weather.png updated")
         if interactive then
             UIManager:show(InfoMessage:new{

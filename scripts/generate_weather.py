@@ -481,7 +481,7 @@ def render_weather(forecast: dict[str, Any], aqi: dict[str, Any] | None, output_
     f_foot = fonts.get(20, bold=False)
     draw.line((margin, 1384, WIDTH - margin, 1384), fill=180, width=1)
     draw.text((margin, 1396), f"日出 {sunrise}  ·  日落 {sunset}", font=f_foot, fill=80)
-    right_foot = "Open-Meteo · 每30分钟自动更新"
+    right_foot = "Open-Meteo · 每小时自动更新"
     draw.text((WIDTH - margin - text_width(draw, right_foot, f_foot), 1396), right_foot, font=f_foot, fill=80)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
