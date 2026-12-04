@@ -1,3 +1,4 @@
+local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
@@ -11,12 +12,96 @@ local IMAGE_URL = "https://mxz99344.github.io/kindle-guangzhou-weather/weather.p
 local SAVE_DIR = "/mnt/us/koreader/screensaver_gz"
 local SAVE_FILE = SAVE_DIR .. "/weather.png"
 local TMP_FILE = SAVE_DIR .. "/weather.png.tmp"
-local MIN_REFRESH_INTERVAL = 3600
+
+-- Beijing Time (UTC+8) slots: 02:15, 06:15, 10:15, 14:15, 18:15, 22:15
+local SLOTS_BJ = { 8100, 22500, 36900, 51300, 65700, 80100 }
+local MIN_BATTERY = 15
+local WATCHDOG_TIMEOUT = 40
+
+-- Module-level singleton state so FileManager & ReaderUI instances never double-schedule
+local active_instance = nil
+local active_rtc_cb = nil
+local active_charging_cb = nil
+local pending_test_delay = nil
+local simulated_wakeup = false
+local auto_refreshing = false
+local downloading = false
 
 local GZWeather = WidgetContainer:extend{
     name = "gzweather",
     is_doc_only = false,
 }
+
+local function getPowerd()
+    return (Device.getPowerDevice and Device:getPowerDevice()) or Device.powerd
+end
+
+local function isOnExternalPower()
+    local powerd = getPowerd()
+    if not powerd then
+        return false
+    end
+    local charging = powerd.isCharging and powerd:isCharging()
+    local charged = powerd.isCharged and powerd:isCharged()
+    return (charging or charged) and true or false
+end
+
+local function getBatteryPercent()
+    local powerd = getPowerd()
+    if powerd and powerd.getCapacity then
+        local ok, cap = pcall(function()
+            return powerd:getCapacity()
+        end)
+        if ok and type(cap) == "number" then
+            return cap
+        end
+    end
+    return nil
+end
+
+local function isWeatherScreensaverActive()
+    return G_reader_settings:readSetting("screensaver_type") == "random_image"
+        and G_reader_settings:readSetting("screensaver_dir") == SAVE_DIR
+end
+
+local function applyScreensaverSettings()
+    G_reader_settings:saveSetting("screensaver_type", "random_image")
+    G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
+    G_reader_settings:saveSetting("screensaver_show_message", false)
+    G_reader_settings:saveSetting("screensaver_img_background", "white")
+end
+
+local function secondsUntilNextSlot(now_epoch)
+    local bj = now_epoch + 8 * 3600
+    local day_sec = bj % 86400
+    for _, slot in ipairs(SLOTS_BJ) do
+        if slot > day_sec + 120 then
+            return slot - day_sec
+        end
+    end
+    return (86400 - day_sec) + SLOTS_BJ[1]
+end
+
+local function formatBeijingTime(epoch)
+    if not epoch then
+        return _("未知")
+    end
+    return os.date("!%Y-%m-%d %H:%M", epoch + 8 * 3600)
+end
+
+local function clearScheduledWakeups()
+    if active_rtc_cb and Device.wakeup_mgr then
+        pcall(function()
+            Device.wakeup_mgr:removeTasks(nil, active_rtc_cb)
+        end)
+    end
+    active_rtc_cb = nil
+
+    if active_charging_cb then
+        UIManager:unschedule(active_charging_cb)
+        active_charging_cb = nil
+    end
+end
 
 local function isValidPng(path)
     local attr = lfs.attributes(path)
@@ -78,21 +163,175 @@ local function fetchWithCurl(url, dest_path)
     return ret == 0 or ret == true
 end
 
-local function applyScreensaverSettings()
-    G_reader_settings:saveSetting("screensaver_type", "random_image")
-    G_reader_settings:saveSetting("screensaver_dir", SAVE_DIR)
-    G_reader_settings:saveSetting("screensaver_show_message", false)
-    G_reader_settings:saveSetting("screensaver_img_background", "white")
-end
-
 function GZWeather:init()
     lfs.mkdir(SAVE_DIR)
+    active_instance = self
     self.ui.menu:registerToMainMenu(self)
 
     if G_reader_settings:hasNot("gzweather_initialized") then
         applyScreensaverSettings()
-        G_reader_settings:saveSetting("gzweather_auto_sync", true)
+        G_reader_settings:saveSetting("gzweather_schedule_enabled", true)
         G_reader_settings:saveSetting("gzweather_initialized", true)
+    elseif G_reader_settings:hasNot("gzweather_schedule_enabled") then
+        G_reader_settings:saveSetting("gzweather_schedule_enabled", true)
+    end
+end
+
+function GZWeather:onCloseWidget()
+    if active_instance == self then
+        active_instance = nil
+    end
+end
+
+function GZWeather:armNextWakeup(custom_delay)
+    clearScheduledWakeups()
+
+    if not G_reader_settings:isTrue("gzweather_schedule_enabled") then
+        G_reader_settings:delSetting("gzweather_next_wake")
+        return
+    end
+    if not isWeatherScreensaverActive() then
+        G_reader_settings:delSetting("gzweather_next_wake")
+        return
+    end
+
+    local on_power = isOnExternalPower()
+    local cap = getBatteryPercent()
+    if not on_power and cap and cap <= MIN_BATTERY then
+        logger.warn("GZWeather: battery too low for RTC wakeup:", cap)
+        G_reader_settings:delSetting("gzweather_next_wake")
+        return
+    end
+
+    local delay = custom_delay or secondsUntilNextSlot(os.time())
+    G_reader_settings:saveSetting("gzweather_next_wake", os.time() + delay)
+
+    if on_power then
+        active_charging_cb = function()
+            active_charging_cb = nil
+            local target = active_instance or self
+            target:runChargingRefresh()
+        end
+        UIManager:scheduleIn(delay, active_charging_cb)
+        logger.info("GZWeather: armed charging timer in seconds:", delay)
+    elseif Device.wakeup_mgr then
+        active_rtc_cb = function()
+            logger.info("GZWeather: RTC wakeup alarm fired")
+            simulated_wakeup = true
+            auto_refreshing = true
+            local powerd = getPowerd()
+            if powerd and powerd.toggleSuspend then
+                powerd:toggleSuspend()
+            end
+        end
+        Device.wakeup_mgr:addTask(delay, active_rtc_cb)
+        logger.info("GZWeather: armed RTC wakeup in seconds:", delay)
+    else
+        logger.warn("GZWeather: Device.wakeup_mgr unavailable on this device")
+        G_reader_settings:delSetting("gzweather_next_wake")
+    end
+end
+
+function GZWeather:runChargingRefresh()
+    if not Device.screen_saver_mode or not isWeatherScreensaverActive() or not isOnExternalPower() then
+        return
+    end
+    local was_wifi_on = NetworkMgr:isWifiOn()
+    local function finishRepaint()
+        if not was_wifi_on and NetworkMgr:isWifiOn() then
+            NetworkMgr:disableWifi(nil, false)
+        end
+        if Device.screen_saver_mode then
+            require("ui/screensaver"):show()
+        end
+        self:armNextWakeup()
+    end
+
+    if NetworkMgr:isOnline() then
+        self:downloadWeather(false)
+        finishRepaint()
+    else
+        local ok = NetworkMgr:enableWifi(function()
+            self:downloadWeather(false)
+            finishRepaint()
+        end, false)
+        if ok == false then
+            finishRepaint()
+        end
+    end
+end
+
+function GZWeather:runUnattendedRefreshAndSleep()
+    local was_wifi_on = NetworkMgr:isWifiOn()
+    local finished = false
+    local watchdog_cb
+
+    local function finishAndSleep()
+        if finished then
+            return
+        end
+        finished = true
+        if watchdog_cb then
+            UIManager:unschedule(watchdog_cb)
+            watchdog_cb = nil
+        end
+        if not was_wifi_on and NetworkMgr:isWifiOn() then
+            NetworkMgr:disableWifi(nil, false)
+        end
+        UIManager:scheduleIn(2, function()
+            if auto_refreshing then
+                auto_refreshing = false
+                local powerd = getPowerd()
+                if powerd and powerd.toggleSuspend then
+                    logger.info("GZWeather: returning device to suspend after refresh")
+                    powerd:toggleSuspend()
+                end
+            end
+        end)
+    end
+
+    watchdog_cb = function()
+        logger.warn("GZWeather: unattended refresh watchdog timeout, forcing sleep")
+        finishAndSleep()
+    end
+    UIManager:scheduleIn(WATCHDOG_TIMEOUT, watchdog_cb)
+
+    if NetworkMgr:isOnline() then
+        self:downloadWeather(false)
+        finishAndSleep()
+    else
+        local ok = NetworkMgr:enableWifi(function()
+            self:downloadWeather(false)
+            finishAndSleep()
+        end, false)
+        if ok == false then
+            logger.warn("GZWeather: silent enableWifi failed")
+            finishAndSleep()
+        end
+    end
+end
+
+function GZWeather:onSuspend()
+    if active_instance and active_instance ~= self then
+        return
+    end
+    auto_refreshing = false
+    local custom = pending_test_delay
+    pending_test_delay = nil
+    self:armNextWakeup(custom)
+end
+
+function GZWeather:onResume()
+    if active_instance and active_instance ~= self then
+        return
+    end
+    if simulated_wakeup then
+        simulated_wakeup = false
+        clearScheduledWakeups()
+        self:runUnattendedRefreshAndSleep()
+    else
+        auto_refreshing = false
+        clearScheduledWakeups()
     end
 end
 
@@ -110,6 +349,32 @@ function GZWeather:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("定时唤醒更新（06:15起每4小时）"),
+                checked_func = function()
+                    return G_reader_settings:isTrue("gzweather_schedule_enabled")
+                end,
+                callback = function()
+                    local cur = G_reader_settings:isTrue("gzweather_schedule_enabled")
+                    G_reader_settings:saveSetting("gzweather_schedule_enabled", not cur)
+                    if cur then
+                        clearScheduledWakeups()
+                        G_reader_settings:delSetting("gzweather_next_wake")
+                    end
+                end,
+            },
+            {
+                text = _("测试 2 分钟后定时唤醒更新"),
+                callback = function()
+                    applyScreensaverSettings()
+                    G_reader_settings:saveSetting("gzweather_schedule_enabled", true)
+                    pending_test_delay = 120
+                    UIManager:show(InfoMessage:new{
+                        text = _("已预约 2 分钟后唤醒测试！\n请现在按一下电源键锁屏，等待约 2 分钟，观察屏幕自动唤醒拉取最新天气并重新休眠。"),
+                        timeout = 6,
+                    })
+                end,
+            },
+            {
                 text = _("启用为当前锁屏壁纸"),
                 callback = function()
                     applyScreensaverSettings()
@@ -120,28 +385,27 @@ function GZWeather:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("连网时自动更新"),
-                checked_func = function()
-                    return G_reader_settings:isTrue("gzweather_auto_sync")
-                end,
-                callback = function()
-                    local cur = G_reader_settings:isTrue("gzweather_auto_sync")
-                    G_reader_settings:saveSetting("gzweather_auto_sync", not cur)
-                end,
-            },
-            {
-                text = _("查看更新状态"),
+                text = _("查看定时与更新状态"),
                 callback = function()
                     local last = G_reader_settings:readSetting("gzweather_last_update")
-                    local last_str = last and os.date("%Y-%m-%d %H:%M:%S", last) or _("尚未连网更新")
+                    local last_res = G_reader_settings:readSetting("gzweather_last_result") or _("尚未同步")
+                    local next_w = G_reader_settings:readSetting("gzweather_next_wake")
                     local attr = lfs.attributes(SAVE_FILE)
-                    local file_str = attr and string.format("%d KB", math.floor(attr.size / 1024)) or _("暂无缓存图片")
+                    local file_str = attr and string.format("%d KB", math.floor(attr.size / 1024)) or _("暂无图片")
+                    local cap = getBatteryPercent()
+                    local cap_str = cap and string.format("%d%%", cap) or _("未知")
+                    local rtc_str = Device.wakeup_mgr and _("支持 (RTC)") or _("不支持")
+                    local next_str = next_w and formatBeijingTime(next_w)
+                        or formatBeijingTime(os.time() + secondsUntilNextSlot(os.time()))
                     UIManager:show(InfoMessage:new{
                         text = string.format(
-                            _("最近同步：%s\n本地图片：%s\n目录：%s"),
-                            last_str,
-                            file_str,
-                            SAVE_DIR
+                            _("硬件定时：%s\n下次唤醒：%s (北京时间)\n最近同步：%s (%s)\n当前电量：%s\n本地图片：%s"),
+                            rtc_str,
+                            next_str,
+                            formatBeijingTime(last),
+                            last_res,
+                            cap_str,
+                            file_str
                         ),
                     })
                 end,
@@ -150,39 +414,11 @@ function GZWeather:addToMainMenu(menu_items)
     }
 end
 
-function GZWeather:shouldAutoRefresh()
-    if not G_reader_settings:isTrue("gzweather_auto_sync") then
-        return false
-    end
-    local last = G_reader_settings:readSetting("gzweather_last_update") or 0
-    return (os.time() - last) >= MIN_REFRESH_INTERVAL
-end
-
-function GZWeather:onNetworkConnected()
-    if not self:shouldAutoRefresh() then
-        return
-    end
-    UIManager:scheduleIn(2, function()
-        if NetworkMgr:isOnline() then
-            self:downloadWeather(false)
-        end
-    end)
-end
-
-function GZWeather:onSuspend()
-    if not self:shouldAutoRefresh() then
-        return
-    end
-    if NetworkMgr:isOnline() then
-        self:downloadWeather(false)
-    end
-end
-
 function GZWeather:downloadWeather(interactive)
-    if self._downloading then
+    if downloading then
         return
     end
-    self._downloading = true
+    downloading = true
     lfs.mkdir(SAVE_DIR)
 
     local url = string.format("%s?t=%d", IMAGE_URL, os.time())
@@ -198,6 +434,7 @@ function GZWeather:downloadWeather(interactive)
         os.remove(SAVE_FILE)
         os.rename(TMP_FILE, SAVE_FILE)
         G_reader_settings:saveSetting("gzweather_last_update", os.time())
+        G_reader_settings:saveSetting("gzweather_last_result", "成功")
         applyScreensaverSettings()
         logger.info("GZWeather: weather.png updated")
         if interactive then
@@ -208,6 +445,7 @@ function GZWeather:downloadWeather(interactive)
         end
     else
         os.remove(TMP_FILE)
+        G_reader_settings:saveSetting("gzweather_last_result", "失败")
         logger.warn("GZWeather: failed to download valid PNG")
         if interactive then
             UIManager:show(InfoMessage:new{
@@ -217,7 +455,7 @@ function GZWeather:downloadWeather(interactive)
         end
     end
 
-    self._downloading = false
+    downloading = false
 end
 
 return GZWeather
