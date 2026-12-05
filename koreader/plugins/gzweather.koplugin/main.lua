@@ -1,5 +1,6 @@
 local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
+local JSON = require("json")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -8,18 +9,21 @@ local logger = require("logger")
 local socketutil = require("socketutil")
 local _ = require("gettext")
 
+local FORECAST_URL = "https://api.open-meteo.com/v1/forecast?latitude=23.1291&longitude=113.2644&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&hourly=temperature_2m,precipitation_probability,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&timezone=Asia%2FShanghai&forecast_days=5"
+local AQI_URL = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=23.1291&longitude=113.2644&current=pm2_5,us_aqi&timezone=Asia%2FShanghai"
 local IMAGE_URL = "https://mxz99344.github.io/kindle-guangzhou-weather/weather.png"
 local SAVE_DIR = "/mnt/us/koreader/screensaver_gz"
 local SAVE_FILE = SAVE_DIR .. "/weather.png"
 local TMP_FILE = SAVE_DIR .. "/weather.png.tmp"
+local TMP_JSON = SAVE_DIR .. "/weather.json.tmp"
 
 -- Beijing Time (UTC+8) slots: 02:15, 06:15, 10:15, 14:15, 18:15, 22:15
 local SLOTS_BJ = { 8100, 22500, 36900, 51300, 65700, 80100 }
 local MIN_BATTERY = 15
 local WATCHDOG_TIMEOUT = 65
-local WIFI_SETTLE_DELAY = 4
+local WIFI_SETTLE_DELAY = 7
 local DOWNLOAD_MAX_ATTEMPTS = 4
-local DOWNLOAD_RETRY_DELAY = 6
+local DOWNLOAD_RETRY_DELAY = 5
 
 -- Module-level singleton state so FileManager & ReaderUI instances never double-schedule
 local active_instance = nil
@@ -173,6 +177,59 @@ local function fetchWithCurl(url, dest_path)
     )
     local ret = os.execute(cmd)
     return (ret == 0 or ret == true), tostring(ret)
+end
+
+local function fetchUrlToString(url)
+    local https = require("ssl.https")
+    local ltn12 = require("ltn12")
+    local current_url = url
+    local body_str = nil
+    local err_info = nil
+
+    socketutil:set_timeout(8, 15)
+    for _ = 1, 3 do
+        local chunks = {}
+        local res, code, headers = https.request{
+            url = current_url,
+            sink = ltn12.sink.table(chunks),
+            redirect = false,
+        }
+        if res and (code == 301 or code == 302 or code == 303 or code == 307 or code == 308) then
+            local loc = headers and (headers.location or headers.Location)
+            if loc and loc ~= "" then
+                current_url = loc
+            else
+                err_info = code
+                break
+            end
+        elseif res and code == 200 then
+            body_str = table.concat(chunks)
+            break
+        else
+            err_info = code
+            break
+        end
+    end
+    socketutil:reset_timeout()
+
+    if body_str and #body_str > 0 then
+        return body_str, nil
+    end
+
+    local curl_ok, curl_err = fetchWithCurl(url, TMP_JSON)
+    if curl_ok then
+        local f = io.open(TMP_JSON, "rb")
+        if f then
+            local content = f:read("*a")
+            f:close()
+            os.remove(TMP_JSON)
+            if content and #content > 0 then
+                return content, nil
+            end
+        end
+    end
+    os.remove(TMP_JSON)
+    return nil, string.format("https=%s,curl=%s", tostring(err_info), tostring(curl_err))
 end
 
 function GZWeather:init()
@@ -451,38 +508,79 @@ function GZWeather:downloadWeather(interactive)
     downloading = true
     lfs.mkdir(SAVE_DIR)
 
-    local url = string.format("%s?t=%d", IMAGE_URL, os.time())
-    local ok, fetched_luasec, code_or_err = pcall(fetchWithLuaSec, url, TMP_FILE)
-    local fetched = ok and fetched_luasec == true
+    local result_ok = false
+    local success_label = "实时渲染成功"
 
-    if not fetched or not isValidPng(TMP_FILE) then
-        logger.warn("GZWeather: LuaSec download failed:", tostring(ok), tostring(fetched_luasec), tostring(code_or_err), "trying curl fallback")
-        local curl_ok, curl_err = fetchWithCurl(url, TMP_FILE)
-        fetched = curl_ok
-        if not curl_ok then
-            logger.warn("GZWeather: curl fallback failed:", tostring(curl_err))
+    -- Primary path: fetch live Open-Meteo JSON and render 1072x1448 PNG locally
+    local ok_live, forecast_str, fetch_err = pcall(fetchUrlToString, FORECAST_URL)
+    if ok_live and forecast_str then
+        local dec_ok, forecast = pcall(JSON.decode, forecast_str)
+        if dec_ok and type(forecast) == "table" and forecast.current then
+            local aqi = nil
+            local ok_aqi, aqi_str = pcall(fetchUrlToString, AQI_URL)
+            if ok_aqi and aqi_str then
+                local aqi_dec_ok, aqi_tbl = pcall(JSON.decode, aqi_str)
+                if aqi_dec_ok and type(aqi_tbl) == "table" then
+                    aqi = aqi_tbl
+                end
+            end
+            local ok_mod, WeatherRender = pcall(require, "weather_render")
+            if ok_mod and WeatherRender then
+                local render_ok, render_err = pcall(WeatherRender.render, forecast, aqi, TMP_FILE, os.time())
+                if render_ok and isValidPng(TMP_FILE) then
+                    result_ok = true
+                else
+                    logger.warn("GZWeather: local render failed:", tostring(render_err))
+                    os.remove(TMP_FILE)
+                end
+            else
+                logger.warn("GZWeather: failed to load weather_render:", tostring(WeatherRender))
+            end
+        else
+            logger.warn("GZWeather: forecast JSON decode failed")
+        end
+    else
+        logger.warn("GZWeather: live Open-Meteo fetch failed:", tostring(ok_live), tostring(fetch_err))
+    end
+
+    -- Fallback path: fetch pre-rendered PNG from GitHub Pages
+    if not result_ok then
+        local url = string.format("%s?t=%d", IMAGE_URL, os.time())
+        local ok, fetched_luasec, code_or_err = pcall(fetchWithLuaSec, url, TMP_FILE)
+        local fetched = ok and fetched_luasec == true
+
+        if not fetched or not isValidPng(TMP_FILE) then
+            logger.warn("GZWeather: LuaSec fallback failed:", tostring(ok), tostring(fetched_luasec), tostring(code_or_err), "trying curl")
+            local curl_ok, curl_err = fetchWithCurl(url, TMP_FILE)
+            fetched = curl_ok
+            if not curl_ok then
+                logger.warn("GZWeather: curl fallback failed:", tostring(curl_err))
+            end
+        end
+
+        if fetched and isValidPng(TMP_FILE) then
+            result_ok = true
+            success_label = "GitHub兜底成功"
         end
     end
 
-    local result_ok = false
-    if fetched and isValidPng(TMP_FILE) then
+    if result_ok and isValidPng(TMP_FILE) then
         os.remove(SAVE_FILE)
         os.rename(TMP_FILE, SAVE_FILE)
         G_reader_settings:saveSetting("gzweather_last_update", os.time())
-        G_reader_settings:saveSetting("gzweather_last_result", "成功")
+        G_reader_settings:saveSetting("gzweather_last_result", success_label)
         applyScreensaverSettings()
-        logger.info("GZWeather: weather.png updated")
-        result_ok = true
+        logger.info("GZWeather: weather.png updated via", success_label)
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("广州天气屏保已更新！锁屏即可查看最新天气。"),
+                text = string.format(_("广州天气屏保已更新（%s）！\n锁屏即可查看最新天气。"), success_label),
                 timeout = 3,
             })
         end
     else
         os.remove(TMP_FILE)
         G_reader_settings:saveSetting("gzweather_last_result", "失败")
-        logger.warn("GZWeather: failed to download valid PNG")
+        logger.warn("GZWeather: failed to update valid PNG")
         if interactive then
             UIManager:show(InfoMessage:new{
                 text = _("更新失败，请检查 Wi-Fi 是否连接正常后重试。"),
