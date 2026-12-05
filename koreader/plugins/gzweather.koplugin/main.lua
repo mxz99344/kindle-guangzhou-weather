@@ -16,12 +16,16 @@ local TMP_FILE = SAVE_DIR .. "/weather.png.tmp"
 -- Beijing Time (UTC+8) slots: 02:15, 06:15, 10:15, 14:15, 18:15, 22:15
 local SLOTS_BJ = { 8100, 22500, 36900, 51300, 65700, 80100 }
 local MIN_BATTERY = 15
-local WATCHDOG_TIMEOUT = 40
+local WATCHDOG_TIMEOUT = 65
+local WIFI_SETTLE_DELAY = 4
+local DOWNLOAD_MAX_ATTEMPTS = 4
+local DOWNLOAD_RETRY_DELAY = 6
 
 -- Module-level singleton state so FileManager & ReaderUI instances never double-schedule
 local active_instance = nil
 local active_rtc_cb = nil
 local active_charging_cb = nil
+local active_retry_cb = nil
 local pending_test_delay = nil
 local simulated_wakeup = false
 local auto_refreshing = false
@@ -89,7 +93,15 @@ local function formatBeijingTime(epoch)
     return os.date("!%Y-%m-%d %H:%M", epoch + 8 * 3600)
 end
 
+local function clearRetryTimer()
+    if active_retry_cb then
+        UIManager:unschedule(active_retry_cb)
+        active_retry_cb = nil
+    end
+end
+
 local function clearScheduledWakeups()
+    clearRetryTimer()
     if active_rtc_cb and Device.wakeup_mgr then
         pcall(function()
             Device.wakeup_mgr:removeTasks(nil, active_rtc_cb)
@@ -160,7 +172,7 @@ local function fetchWithCurl(url, dest_path)
         url
     )
     local ret = os.execute(cmd)
-    return ret == 0 or ret == true
+    return (ret == 0 or ret == true), tostring(ret)
 end
 
 function GZWeather:init()
@@ -232,12 +244,33 @@ function GZWeather:armNextWakeup(custom_delay)
     end
 end
 
+function GZWeather:startDownloadWithRetries(on_done)
+    clearRetryTimer()
+    local attempt = 0
+    local function tryOnce()
+        active_retry_cb = nil
+        attempt = attempt + 1
+        logger.info("GZWeather: download attempt", attempt, "of", DOWNLOAD_MAX_ATTEMPTS)
+        local success = self:downloadWeather(false)
+        if success or attempt >= DOWNLOAD_MAX_ATTEMPTS then
+            on_done(success)
+            return
+        end
+        logger.info("GZWeather: scheduling retry in seconds:", DOWNLOAD_RETRY_DELAY)
+        active_retry_cb = tryOnce
+        UIManager:scheduleIn(DOWNLOAD_RETRY_DELAY, active_retry_cb)
+    end
+    active_retry_cb = tryOnce
+    UIManager:scheduleIn(WIFI_SETTLE_DELAY, active_retry_cb)
+end
+
 function GZWeather:runChargingRefresh()
     if not Device.screen_saver_mode or not isWeatherScreensaverActive() or not isOnExternalPower() then
         return
     end
     local was_wifi_on = NetworkMgr:isWifiOn()
     local function finishRepaint()
+        clearRetryTimer()
         if not was_wifi_on and NetworkMgr:isWifiOn() then
             NetworkMgr:disableWifi(nil, false)
         end
@@ -248,12 +281,10 @@ function GZWeather:runChargingRefresh()
     end
 
     if NetworkMgr:isOnline() then
-        self:downloadWeather(false)
-        finishRepaint()
+        self:startDownloadWithRetries(finishRepaint)
     else
         local ok = NetworkMgr:enableWifi(function()
-            self:downloadWeather(false)
-            finishRepaint()
+            self:startDownloadWithRetries(finishRepaint)
         end, false)
         if ok == false then
             finishRepaint()
@@ -271,6 +302,7 @@ function GZWeather:runUnattendedRefreshAndSleep()
             return
         end
         finished = true
+        clearRetryTimer()
         if watchdog_cb then
             UIManager:unschedule(watchdog_cb)
             watchdog_cb = nil
@@ -297,12 +329,10 @@ function GZWeather:runUnattendedRefreshAndSleep()
     UIManager:scheduleIn(WATCHDOG_TIMEOUT, watchdog_cb)
 
     if NetworkMgr:isOnline() then
-        self:downloadWeather(false)
-        finishAndSleep()
+        self:startDownloadWithRetries(finishAndSleep)
     else
         local ok = NetworkMgr:enableWifi(function()
-            self:downloadWeather(false)
-            finishAndSleep()
+            self:startDownloadWithRetries(finishAndSleep)
         end, false)
         if ok == false then
             logger.warn("GZWeather: silent enableWifi failed")
@@ -363,13 +393,13 @@ function GZWeather:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("测试 2 分钟后定时唤醒更新"),
+                text = _("测试 5 分钟后定时唤醒更新"),
                 callback = function()
                     applyScreensaverSettings()
                     G_reader_settings:saveSetting("gzweather_schedule_enabled", true)
-                    pending_test_delay = 120
+                    pending_test_delay = 300
                     UIManager:show(InfoMessage:new{
-                        text = _("已预约 2 分钟后唤醒测试！\n请现在按一下电源键锁屏，等待约 2 分钟，观察屏幕自动唤醒拉取最新天气并重新休眠。"),
+                        text = _("已预约 5 分钟后唤醒测试！\n请现在按一下电源键锁屏，等待约 5 分钟，观察屏幕自动唤醒拉取最新天气并重新休眠（Kindle 硬件休眠约需 3 分钟以上才稳定生效）。"),
                         timeout = 6,
                     })
                 end,
@@ -416,20 +446,25 @@ end
 
 function GZWeather:downloadWeather(interactive)
     if downloading then
-        return
+        return false
     end
     downloading = true
     lfs.mkdir(SAVE_DIR)
 
     local url = string.format("%s?t=%d", IMAGE_URL, os.time())
-    local ok, err = pcall(fetchWithLuaSec, url, TMP_FILE)
-    local fetched = ok and err == true
+    local ok, fetched_luasec, code_or_err = pcall(fetchWithLuaSec, url, TMP_FILE)
+    local fetched = ok and fetched_luasec == true
 
     if not fetched or not isValidPng(TMP_FILE) then
-        logger.warn("GZWeather: LuaSec download failed, trying curl fallback")
-        fetched = fetchWithCurl(url, TMP_FILE)
+        logger.warn("GZWeather: LuaSec download failed:", tostring(ok), tostring(fetched_luasec), tostring(code_or_err), "trying curl fallback")
+        local curl_ok, curl_err = fetchWithCurl(url, TMP_FILE)
+        fetched = curl_ok
+        if not curl_ok then
+            logger.warn("GZWeather: curl fallback failed:", tostring(curl_err))
+        end
     end
 
+    local result_ok = false
     if fetched and isValidPng(TMP_FILE) then
         os.remove(SAVE_FILE)
         os.rename(TMP_FILE, SAVE_FILE)
@@ -437,6 +472,7 @@ function GZWeather:downloadWeather(interactive)
         G_reader_settings:saveSetting("gzweather_last_result", "成功")
         applyScreensaverSettings()
         logger.info("GZWeather: weather.png updated")
+        result_ok = true
         if interactive then
             UIManager:show(InfoMessage:new{
                 text = _("广州天气屏保已更新！锁屏即可查看最新天气。"),
@@ -456,6 +492,7 @@ function GZWeather:downloadWeather(interactive)
     end
 
     downloading = false
+    return result_ok
 end
 
 return GZWeather

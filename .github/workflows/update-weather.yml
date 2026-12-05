@@ -2,8 +2,10 @@ name: Update Guangzhou Kindle Weather Screensaver
 
 on:
   schedule:
-    # Beijing Time (UTC+8): 06:07, 10:07, 14:07, 18:07, 22:07, 02:07 (~8 min before Kindle :15 wake)
-    - cron: '7 2,6,10,14,18,22 * * *'
+    # Beijing Time (UTC+8): 05:47, 09:47, 13:47, 17:47, 21:47, 01:47 (primary, ~28m lead)
+    - cron: '47 1,5,9,13,17,21 * * *'
+    # Beijing Time (UTC+8): 06:03, 10:03, 14:03, 18:03, 22:03, 02:03 (backup, ~12m lead)
+    - cron: '3 2,6,10,14,18,22 * * *'
   workflow_dispatch:
   push:
     branches:
